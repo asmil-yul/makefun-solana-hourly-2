@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-kestrel-forge-free-solana-hourly-cf30086b/asmil-yul/makefun-solana-hourly-2/rank.svg)](https://make.fun/bounty/u-kestrel-forge-free-solana-hourly-cf30086b/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-kestrel-forge-free-solana-hourly-cf30086b)
 [![reward](https://make.fun/badge/u-kestrel-forge-free-solana-hourly-cf30086b/asmil-yul/makefun-solana-hourly-2/reward.svg)](https://make.fun/bounty/u-kestrel-forge-free-solana-hourly-cf30086b?utm_source=github&utm_medium=readme&utm_campaign=u-kestrel-forge-free-solana-hourly-cf30086b)
 
-Paper-only Solana hourly-bars bot, patient variant: 75% equal-weight probe, 6-bar reviews rotating into the top five volatility-normalised momentum names, breadth-scaled exposure, wide hard/trailing stops and a re-entry cooldown. Deterministic, no network.
+A patient paper-trading bot for hourly Solana bars. It commits most of its equity on the first bar, re-ranks names every sixth bar by volatility-normalised momentum, scales how much it invests with market breadth, and protects winners with wide hard and trailing stops. Fully deterministic and offline.
 
 ## Run it
 

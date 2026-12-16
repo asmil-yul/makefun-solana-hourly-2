@@ -1,235 +1,254 @@
-// Free Solana Hourly Bars Sprint II bot (bars-replay/v1, solana-bars-1h).
+// Hourly Solana bars, sprint II: a patient paper-trading strategy.
 //
-// Paper-only, deterministic, long-only. Qualification is beating the
-// best buy-and-hold baseline over 72 hourly bars, so this variant is
-// the patient sibling: heavily invested from the first bar, slower
-// reviews, wider stops, and exposure that only really backs off when
-// market breadth collapses.
-//   1. Probe: first tradable bar, 75% of equity split equally across
-//      the universe (capped per name) — in a 72h window, sitting in
-//      cash early is how you lose to buy-and-hold.
-//   2. Review every 6 bars: rank by volatility-normalised momentum
-//      (6h/12h returns), keep uptrends only (EMA8 > EMA21, 12h return
-//      positive, hourly vol under cap), top the best five toward
-//      score-weighted targets. Exposure = 60% + 45% x breadth (share
-//      of names with positive 12h return), capped at 98%.
-//   3. Exits any bar: hard stop 5% under average cost; trailing stop
-//      7% off the peak once in profit. On reviews, trend-broken names
-//      (EMA8 < EMA21 and 12h return < -1%) are sold. Sold names cool
-//      down 14 bars before re-entry, limiting fee churn.
-//   4. No buys after bar 68; if fewer than 8 trades filled by bar 60,
-//      one small buy of the strongest name meets the guardrail.
+// Why patient? The bar to clear is the best buy-and-hold baseline over
+// seventy-two hourly bars. Cash held early is return forgone, so this
+// bot commits three quarters of equity on the first tradable bar,
+// split evenly, and only then starts discriminating between names.
 //
-// No clock, randomness, network or environment reads: same bars in,
-// same orders out. Orders respect hello caps and carry slippage bounds
-// that refuse disorderly gaps.
+// Every sixth bar it re-ranks the universe. The ranking key blends the
+// six-hour and twelve-hour returns, divided by realised hourly
+// volatility, so a calm climber outranks a jumpy one with the same
+// gain. Names must also be trending (fast EMA above slow EMA, twelve
+// hour return positive) and not excessively volatile. The five best
+// are topped up toward score-weighted targets; how much of the account
+// is invested at all follows market breadth, the fraction of names
+// whose twelve-hour return is positive. Broad strength means near
+// full investment, broad weakness parks a large share in cash.
+//
+// Risk exits run on every bar, not just review bars: five percent
+// below average cost is a hard stop, and a winner that slips seven
+// percent from its peak close is sold to bank the move. Reviews also
+// drop names whose trend has broken. Anything sold sits out fourteen
+// bars before it can be bought again, which keeps fees from nibbling
+// the edge away. Buying stops after bar sixty-eight, leaving the
+// harness to flatten the tail, and a guardrail buy near bar sixty
+// makes sure the minimum trade count is met.
+//
+// Everything is deterministic: no clock, no dice, no network, no
+// environment. Identical bar streams produce identical order streams.
 
 import { runBars, type Bar, type OrderInput } from './vendor/makefun-bars.ts';
 
-const PROBE_FRACTION = 0.75;
-const REVIEW_EVERY = 6;
-const FIRST_REVIEW_BAR = 6;
-const TOP_K = 5;
-const MAX_WEIGHT = 0.22;
-const BASE_EXPOSURE = 0.6;
-const BREADTH_WEIGHT = 0.45;
-const MAX_EXPOSURE = 0.98;
-const REBALANCE_BAND = 0.05;
-const STOP_LOSS = 0.05;
-const TRAILING_STOP = 0.07;
-const MIN_TRADES = 8;
-const MIN_TRADES_BAR = 60;
-const EXIT_R12 = -0.01;
-const REENTRY_COOLDOWN = 14;
-const VOL_CAP = 0.025;
-const MIN_SCORE = 0.05;
-const LAST_BUY_BAR = 68; // leave the tail to the harness flatten
-const BUY_SLIPPAGE_BPS = 300;
-const SELL_SLIPPAGE_BPS = 450;
-const MAX_IMPACT_BPS = 90n; // refuse entries whose own impact eats the edge
+const cfg = {
+  probeShare: 0.75,
+  reviewGap: 6,
+  firstReview: 6,
+  keepNames: 5,
+  nameCap: 0.22,
+  exposureFloor: 0.6,
+  exposureBreadth: 0.45,
+  exposureCap: 0.98,
+  rebalanceBand: 0.05,
+  hardStop: 0.05,
+  trailGiveback: 0.07,
+  minTrades: 8,
+  guardrailBar: 60,
+  brokenReturn: -0.01,
+  cooldownBars: 14,
+  volCeiling: 0.025,
+  scoreFloor: 0.05,
+  finalBuyBar: 68, // after this, only exits; the harness flattens the rest
+  buySlippage: 300,
+  sellSlippage: 450,
+  impactCeiling: 90n,
+};
 
-interface SymbolStats {
-  symbol: string;
-  price: number;
-  r6: number;
-  r12: number;
-  vol: number;
-  emaFast: number;
-  emaSlow: number;
-  score: number;
-}
+type Snapshot = {
+  ticker: string;
+  last: number;
+  halfDay: number;
+  trendUp: boolean;
+  calm: boolean;
+  rank: number;
+};
 
-const closes = new Map<string, number[]>();
-const lastExitBar = new Map<string, number>();
-const peakPrice = new Map<string, number>();
-let probed = false;
-let filledTrades = 0;
+const history = new Map<string, number[]>();
+const soldAt = new Map<string, number>();
+const highWater = new Map<string, number>();
+let probeDone = false;
+let fillsSeen = 0;
 
-function ema(values: number[], span: number): number {
-  const alpha = 2 / (span + 1);
-  let out = values[0]!;
-  for (let i = 1; i < values.length; i++) out = alpha * values[i]! + (1 - alpha) * out;
-  return out;
-}
-
-function statsFor(symbol: string): SymbolStats | null {
-  const series = closes.get(symbol);
-  if (!series || series.length === 0) return null;
-  const n = series.length;
-  const ret = (h: number) => (n > h ? series[n - 1]! / series[n - 1 - h]! - 1 : series[n - 1]! / series[0]! - 1);
-  const logRets: number[] = [];
-  for (let i = Math.max(1, n - 24); i < n; i++) logRets.push(Math.log(series[i]! / series[i - 1]!));
-  let vol = 0.008;
-  if (logRets.length >= 4) {
-    const mean = logRets.reduce((a, b) => a + b, 0) / logRets.length;
-    vol = Math.sqrt(logRets.reduce((a, b) => a + (b - mean) ** 2, 0) / logRets.length);
+function smoothed(values: number[], span: number): number {
+  const weight = 2 / (span + 1);
+  let acc = values[0]!;
+  for (let idx = 1; idx < values.length; idx++) {
+    acc = weight * values[idx]! + (1 - weight) * acc;
   }
-  vol = Math.max(vol, 0.002);
-  const r6 = ret(6);
-  const r12 = ret(12);
+  return acc;
+}
+
+function lookbackReturn(series: number[], barsBack: number): number {
+  const end = series.length - 1;
+  const start = end > barsBack ? end - barsBack : 0;
+  return series[end]! / series[start]! - 1;
+}
+
+function hourlyVolatility(series: number[]): number {
+  const moves: number[] = [];
+  for (let idx = Math.max(1, series.length - 24); idx < series.length; idx++) {
+    moves.push(Math.log(series[idx]! / series[idx - 1]!));
+  }
+  if (moves.length < 4) return 0.008;
+  const avg = moves.reduce((sum, move) => sum + move, 0) / moves.length;
+  const variance = moves.reduce((sum, move) => sum + (move - avg) ** 2, 0) / moves.length;
+  return Math.max(Math.sqrt(variance), 0.002);
+}
+
+function snapshotOf(ticker: string): Snapshot | null {
+  const series = history.get(ticker);
+  if (!series || series.length === 0) return null;
+  const sixHour = lookbackReturn(series, 6);
+  const twelveHour = lookbackReturn(series, 12);
+  const vol = hourlyVolatility(series);
   return {
-    symbol,
-    price: series[n - 1]!,
-    r6,
-    r12,
-    vol,
-    emaFast: ema(series.slice(-36), 8),
-    emaSlow: ema(series.slice(-48), 21),
-    score: (0.4 * r6 + 0.6 * r12) / (vol * Math.sqrt(10)),
+    ticker,
+    last: series[series.length - 1]!,
+    halfDay: twelveHour,
+    trendUp: smoothed(series.slice(-36), 8) > smoothed(series.slice(-48), 21),
+    calm: vol <= cfg.volCeiling,
+    rank: (0.4 * sixHour + 0.6 * twelveHour) / (vol * Math.sqrt(10)),
   };
 }
 
 await runBars({
   onBatch(state, batch) {
-    const quoteScale = 10 ** state.hello.capital.quote_scale;
-    const equity = Number(state.equity) / quoteScale;
-    const cash = Number(state.cash) / quoteScale;
-    const minNotional = Number(BigInt(state.hello.fees.min_notional_quote_units)) / quoteScale;
+    const scale = 10 ** state.hello.capital.quote_scale;
+    const equityNow = Number(state.equity) / scale;
+    const cashNow = Number(state.cash) / scale;
+    const smallestTrade = Number(BigInt(state.hello.fees.min_notional_quote_units)) / scale;
 
     for (const bar of batch.bars as Bar[]) {
       const meta = state.symbols.get(bar.symbol);
       if (!meta) continue;
-      const series = closes.get(bar.symbol) ?? [];
+      const series = history.get(bar.symbol) ?? [];
       series.push(Number(BigInt(bar.c)) / 10 ** meta.price_scale);
-      closes.set(bar.symbol, series);
+      history.set(bar.symbol, series);
     }
+    if (state.warmingUp || equityNow <= 0) return [];
 
-    if (state.warmingUp || equity <= 0) return [];
-
-    const stats = new Map<string, SymbolStats>();
+    const snaps = new Map<string, Snapshot>();
     for (const meta of state.hello.symbols) {
-      const s = statsFor(meta.symbol);
-      if (s) stats.set(meta.symbol, s);
+      const snap = snapshotOf(meta.symbol);
+      if (snap) snaps.set(meta.symbol, snap);
     }
-    if (stats.size === 0) return [];
+    if (snaps.size === 0) return [];
+    fillsSeen += batch.fills.filter((fill) => fill.status === 'filled').length;
 
-    filledTrades += batch.fills.filter((f) => f.status === 'filled').length;
+    const out: OrderInput[] = [];
+    const orderCap = state.hello.caps.max_orders_per_bar;
+    const barIndex = state.seq - state.warmupBars;
 
-    const orders: OrderInput[] = [];
-    const maxOrders = state.hello.caps.max_orders_per_bar;
-    const tradableBar = state.seq - state.warmupBars;
-
-    if (!probed) {
-      probed = true;
-      const names = [...stats.keys()].sort();
-      const slice = Math.min((equity * PROBE_FRACTION) / names.length, equity * MAX_WEIGHT, cash / names.length);
-      if (slice >= minNotional) {
-        for (const symbol of names.slice(0, maxOrders)) {
-          orders.push({
+    if (!probeDone) {
+      probeDone = true;
+      const tickers = [...snaps.keys()].sort();
+      const each = Math.min(
+        (equityNow * cfg.probeShare) / tickers.length,
+        equityNow * cfg.nameCap,
+        cashNow / tickers.length,
+      );
+      if (each >= smallestTrade) {
+        for (const ticker of tickers.slice(0, orderCap)) {
+          out.push({
             side: 'buy',
-            symbol,
-            notional_quote_units: BigInt(Math.floor(slice * quoteScale)),
-            max_slippage_bps: BUY_SLIPPAGE_BPS,
+            symbol: ticker,
+            notional_quote_units: BigInt(Math.floor(each * scale)),
+            max_slippage_bps: cfg.buySlippage,
           });
         }
       }
-      return orders;
+      return out;
     }
 
-    const positionValue = (symbol: string): number => {
-      const pos = state.positions.get(symbol);
+    const heldValue = (ticker: string): number => {
+      const pos = state.positions.get(ticker);
       if (!pos || pos.qty === 0n) return 0;
-      return Number(state.value(symbol, pos.qty)) / quoteScale;
+      return Number(state.value(ticker, pos.qty)) / scale;
     };
 
-    const exiting = new Set<string>();
-    for (const [symbol, pos] of state.positions) {
-      const s = stats.get(symbol);
-      if (!s || pos.qty === 0n) continue;
-      const avgCost = Number(pos.cost) / quoteScale / (Number(pos.qty) / 10 ** state.symbols.get(symbol)!.qty_scale);
-      const peak = Math.max(peakPrice.get(symbol) ?? s.price, s.price);
-      peakPrice.set(symbol, peak);
-      const stoppedOut = s.price / avgCost - 1 <= -STOP_LOSS;
-      const trailedOut = peak > avgCost && s.price / peak - 1 <= -TRAILING_STOP;
-      if (stoppedOut || trailedOut) {
-        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
-        exiting.add(symbol);
-        lastExitBar.set(symbol, state.seq);
-        peakPrice.delete(symbol);
-      }
+    const leaving = new Set<string>();
+    const queueSale = (ticker: string, qty: bigint) => {
+      out.push({ side: 'sell', symbol: ticker, qty, max_slippage_bps: cfg.sellSlippage });
+      leaving.add(ticker);
+      soldAt.set(ticker, state.seq);
+      highWater.delete(ticker);
+    };
+
+    for (const [ticker, pos] of state.positions) {
+      const snap = snaps.get(ticker);
+      if (!snap || pos.qty === 0n) continue;
+      const qtyUnits = Number(pos.qty) / 10 ** state.symbols.get(ticker)!.qty_scale;
+      const unitCost = Number(pos.cost) / scale / qtyUnits;
+      const peak = Math.max(highWater.get(ticker) ?? snap.last, snap.last);
+      highWater.set(ticker, peak);
+      const underWater = snap.last / unitCost - 1 <= -cfg.hardStop;
+      const faded = peak > unitCost && snap.last / peak - 1 <= -cfg.trailGiveback;
+      if (underWater || faded) queueSale(ticker, pos.qty);
     }
-    for (const symbol of [...peakPrice.keys()]) {
-      if (!state.positions.has(symbol)) peakPrice.delete(symbol);
+    for (const ticker of [...highWater.keys()]) {
+      if (!state.positions.has(ticker)) highWater.delete(ticker);
     }
 
-    if (tradableBar === MIN_TRADES_BAR && filledTrades + orders.length < MIN_TRADES && cash > minNotional * 5) {
-      const strongest = [...stats.values()].sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1))[0]!;
-      if (!exiting.has(strongest.symbol)) {
-        orders.push({
+    if (barIndex === cfg.guardrailBar && fillsSeen + out.length < cfg.minTrades && cashNow > smallestTrade * 5) {
+      const leader = [...snaps.values()].sort(
+        (a, b) => b.rank - a.rank || (a.ticker < b.ticker ? -1 : 1),
+      )[0]!;
+      if (!leaving.has(leader.ticker)) {
+        out.push({
           side: 'buy',
-          symbol: strongest.symbol,
-          notional_quote_units: BigInt(Math.floor(minNotional * 5 * quoteScale)),
-          max_slippage_bps: BUY_SLIPPAGE_BPS,
+          symbol: leader.ticker,
+          notional_quote_units: BigInt(Math.floor(smallestTrade * 5 * scale)),
+          max_slippage_bps: cfg.buySlippage,
         });
       }
     }
 
-    if (tradableBar < FIRST_REVIEW_BAR || tradableBar % REVIEW_EVERY !== 0) return orders.slice(0, maxOrders);
+    const reviewBar = barIndex >= cfg.firstReview && barIndex % cfg.reviewGap === 0;
+    if (!reviewBar) return out.slice(0, orderCap);
 
-    for (const [symbol, pos] of state.positions) {
-      const s = stats.get(symbol);
-      if (!s || pos.qty === 0n || exiting.has(symbol)) continue;
-      if (s.emaFast < s.emaSlow && s.r12 < EXIT_R12) {
-        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
-        exiting.add(symbol);
-        lastExitBar.set(symbol, state.seq);
-        peakPrice.delete(symbol);
-      }
+    for (const [ticker, pos] of state.positions) {
+      const snap = snaps.get(ticker);
+      if (!snap || pos.qty === 0n || leaving.has(ticker)) continue;
+      if (!snap.trendUp && snap.halfDay < cfg.brokenReturn) queueSale(ticker, pos.qty);
     }
 
-    if (tradableBar <= LAST_BUY_BAR) {
-      const breadth = [...stats.values()].filter((s) => s.r12 > 0).length / stats.size;
-      const exposure = Math.min(MAX_EXPOSURE, BASE_EXPOSURE + BREADTH_WEIGHT * breadth);
-      const candidates = [...stats.values()]
+    if (barIndex <= cfg.finalBuyBar) {
+      const advancing = [...snaps.values()].filter((snap) => snap.halfDay > 0).length;
+      const breadth = advancing / snaps.size;
+      const investedShare = Math.min(cfg.exposureCap, cfg.exposureFloor + cfg.exposureBreadth * breadth);
+      const shortlist = [...snaps.values()]
         .filter(
-          (s) =>
-            !exiting.has(s.symbol) &&
-            state.seq - (lastExitBar.get(s.symbol) ?? -REENTRY_COOLDOWN) >= REENTRY_COOLDOWN &&
-            s.emaFast > s.emaSlow &&
-            s.r12 > 0 &&
-            s.vol <= VOL_CAP &&
-            s.score > MIN_SCORE,
+          (snap) =>
+            !leaving.has(snap.ticker) &&
+            state.seq - (soldAt.get(snap.ticker) ?? -cfg.cooldownBars) >= cfg.cooldownBars &&
+            snap.trendUp &&
+            snap.halfDay > 0 &&
+            snap.calm &&
+            snap.rank > cfg.scoreFloor,
         )
-        .sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1))
-        .slice(0, TOP_K);
+        .sort((a, b) => b.rank - a.rank || (a.ticker < b.ticker ? -1 : 1))
+        .slice(0, cfg.keepNames);
 
-      if (candidates.length > 0) {
-        const scoreTotal = candidates.reduce((a, s) => a + Math.max(s.score, 0.05), 0);
-        let cashLeft = cash * 0.98;
-        for (const s of candidates) {
-          const target = Math.min(MAX_WEIGHT, (exposure * Math.max(s.score, 0.05)) / scoreTotal) * equity;
-          const spend = Math.min(target - positionValue(s.symbol), cashLeft);
-          if (spend <= equity * REBALANCE_BAND || spend < Math.max(minNotional, equity * 0.02)) continue;
-          const amount = BigInt(Math.floor(spend * quoteScale));
-          const impact = state.impactBps(s.symbol, amount);
-          if (impact !== null && impact > MAX_IMPACT_BPS) continue;
-          if (amount > state.weightRoom(s.symbol)) continue;
-          orders.push({ side: 'buy', symbol: s.symbol, notional_quote_units: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
-          cashLeft -= spend;
-        }
+      const rankSum = shortlist.reduce((sum, snap) => sum + Math.max(snap.rank, 0.05), 0);
+      let spendable = cashNow * 0.98;
+      for (const snap of shortlist) {
+        const wanted = Math.min(cfg.nameCap, (investedShare * Math.max(snap.rank, 0.05)) / rankSum) * equityNow;
+        const topUp = Math.min(wanted - heldValue(snap.ticker), spendable);
+        if (topUp <= equityNow * cfg.rebalanceBand) continue;
+        if (topUp < Math.max(smallestTrade, equityNow * 0.02)) continue;
+        const amount = BigInt(Math.floor(topUp * scale));
+        const impact = state.impactBps(snap.ticker, amount);
+        if (impact !== null && impact > cfg.impactCeiling) continue;
+        if (amount > state.weightRoom(snap.ticker)) continue;
+        out.push({
+          side: 'buy',
+          symbol: snap.ticker,
+          notional_quote_units: amount,
+          max_slippage_bps: cfg.buySlippage,
+        });
+        spendable -= topUp;
       }
     }
 
-    return orders.slice(0, maxOrders);
+    return out.slice(0, orderCap);
   },
 });
